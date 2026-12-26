@@ -2,7 +2,7 @@
 
 z2m-guard is a standalone service, not a Home Assistant integration. It subscribes
 to one retained MQTT topic, decides whether Zigbee2MQTT's outage was planned, and
-publishes its verdict — plus three Home Assistant entities via MQTT discovery.
+publishes its verdict — plus four Home Assistant entities via MQTT discovery.
 Nothing is installed into Home Assistant itself.
 
 ```
@@ -10,8 +10,8 @@ docker compose up ──► zigbee2mqtt recreated ──► all 103 entities "un
                                                         │
 z2m-guard ── hears zigbee2mqtt/bridge/state ────────────┘
           ── knows a restart was announced ──► suppresses the alarm window
-          ── publishes z2m_guard/{state,suppress,last_restart}
-          ── Home Assistant shows the three entities
+          ── publishes z2m_guard/{state,suppress,last_restart,outage_total}
+          ── Home Assistant shows the four diagnostic entities
 ```
 
 What it needs: an MQTT broker, a Z2M instance publishing `zigbee2mqtt/bridge/state`,
@@ -35,7 +35,7 @@ privileged mode, no host ports.
 |---|---|
 | MQTT broker (Mosquitto etc.) | transport for everything the guard does |
 | Zigbee2MQTT ≥ 1.34 with `homeassistant: true` | publishes `zigbee2mqtt/bridge/state`, retained |
-| Home Assistant with the MQTT integration | creates the three entities from discovery |
+| Home Assistant with the MQTT integration | creates the four entities from discovery |
 | Docker + Compose (variant A) or a Linux host with systemd (variant B) | runs the process |
 | A free address in the broker's network | the guard only talks to the broker and to Prometheus |
 
@@ -174,6 +174,10 @@ docker logs --tail 20 z2m-guard
 #   {"kind":"connected","state":"idle","ts_ms":2}
 
 docker exec prometheus wget -qO- http://z2m-guard:8089/healthz   # ok
+docker exec prometheus wget -qO- http://z2m-guard:8089/readyz    # ready
+#   /readyz answers 503 until the guard has an MQTT connection and the broker
+#   accepted its bridge/state subscription: that is the honest probe for a
+#   container healthcheck, /healthz only proves the process.
 docker exec prometheus wget -qO- http://z2m-guard:8089/metrics | grep z2m_guard_mqtt_messages_total
 #   z2m_guard_mqtt_messages_total{kind="bridge"} 1
 ```
@@ -183,8 +187,9 @@ Then look at the broker, not at the logs — this is what Home Assistant will re
 ```bash
 mosquitto_sub -h <broker> -u <user> -P '<password>' \
   -t 'homeassistant/+/z2m_guard/+/config' -v
-# three discovery configs: binary_sensor/z2m_guard/suppress,
-#                          sensor/z2m_guard/state, sensor/z2m_guard/last_restart
+# four discovery configs: binary_sensor/z2m_guard/suppress,
+#                         sensor/z2m_guard/state, sensor/z2m_guard/last_restart,
+#                         sensor/z2m_guard/outage
 ```
 
 A `NotAuthorized` in the log means the ACL or the password is wrong, not the tool.
@@ -197,6 +202,9 @@ configs on its own, usually within seconds:
 - `binary_sensor.z2m_guard_suppress` — `on` while a suppression window is open
 - `sensor.z2m_guard_state` — `idle` / `suspect` / `planned` / `settling` / `outage_confirmed`
 - `sensor.z2m_guard_last_restart` — duration of the last suppressed outage, in seconds
+- `sensor.z2m_guard_outages` — total unattributed outages that escalated (`total_increasing`, `z2m_guard/outage_total`); resynced from the in-memory counter on connect
+
+All four entities are filed under the **Diagnostic** category (`entity_category: diagnostic`).
 
 They appear under **Settings → Devices & services → MQTT → Z2M Guard**. If they do
 not appear: check that Home Assistant's MQTT integration uses the same broker and
@@ -266,7 +274,10 @@ curl -X POST http://172.22.1.51:8089/v1/restart-intent \
 ```
 
 The window is a deadline, never open-ended: after `window_s` the guard is back to
-alarming normally even if nothing happened.
+alarming normally even if nothing happened. An absent `window_s` — or an explicit
+`0`, which is what an unset template variable renders to — opens the 120 s default;
+it is never shortened to something the restart would outlive. Positive values are
+capped at 3600 s.
 
 ## Variant B — static binary + systemd
 
@@ -353,9 +364,17 @@ ExecStart=/bin/bash -c 'exec docker events \
   --config /etc/z2m-guard/config.toml --docker-events-stdin'
 ```
 
+Only exit events from the container named in `guard.container_name` (default
+`zigbee2mqtt`) are accepted as attribution; die events from any other container are
+ignored (logged at debug). The name must be non-empty when `--docker-events-stdin`
+is used, so an unfiltered `docker events` stream cannot claim a planned restart.
+
 `docker events` keeps running as long as the pipe is open; if it exits, systemd
-restarts the unit. Without this wiring the guard still works — planned restarts are
-then attributed solely by the intent endpoint.
+restarts the unit. A broken or malformed event stream (I/O error or non-UTF-8
+line) is logged as an error and stops container attribution for the rest of the
+process lifetime, so check `docker logs`/`journalctl` for
+`docker event stream failed`. Without this wiring the guard still works — planned
+restarts are then attributed solely by the intent endpoint.
 
 ## Variant C — Home Assistant App (HAOS / Supervised only)
 
@@ -463,6 +482,23 @@ Series worth an alert: `z2m_guard_outage_confirmed_total` increasing, and
 means the guard is not receiving bridge state). A ready-made dashboard is in
 `deploy/grafana/z2m-guard.json`.
 
+Ready-made alert rules: `deploy/prometheus/rules/z2m-guard.yml` — six rules on the
+guard's own metrics (`Z2mGuardDown`, `Z2mGuardMqttDisconnected`,
+`Z2mGuardBridgeOffline`, `Z2mGuardWindowStuck`, `Z2mGuardOutageConfirmed`,
+`Z2mGuardFlapping`). Copy the file into the directory Prometheus loads
+(`rule_files`), reload, then prove the expressions before trusting them:
+
+```bash
+promtool check rules /etc/prometheus/rules/z2m-guard.yml
+( cd deploy/prometheus/rules/tests && promtool test rules z2m-guard.tests.yaml )
+curl -X POST http://localhost:9090/-/reload
+```
+
+The unit tests end in `.yaml` on purpose: a `*.yml` glob in `rule_files` must not
+pick them up as live rules. They resolve `../z2m-guard.yml`, so run them from their
+own directory (or `docker exec -w /etc/prometheus/rules/tests prometheus promtool
+test rules z2m-guard.tests.yaml` on a deployed setup).
+
 Scraping over the internal network keeps `/metrics` off the host — the guard
 publishes no ports at all.
 
@@ -492,7 +528,7 @@ Removal leaves retained discovery payloads behind — Home Assistant keeps showi
 `unavailable` entities. Clear them explicitly:
 
 ```bash
-for t in binary_sensor/z2m_guard/suppress sensor/z2m_guard/state sensor/z2m_guard/last_restart; do
+for t in binary_sensor/z2m_guard/suppress sensor/z2m_guard/state sensor/z2m_guard/last_restart sensor/z2m_guard/outage; do
   mosquitto_pub -h <broker> -u <user> -P '<password>' -r -n -t "homeassistant/$t/config"
 done
 docker compose rm -sf z2m-guard

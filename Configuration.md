@@ -33,8 +33,10 @@ the removed dependency chain are in
 | `attribution_window_ms` | `30000` | A container exit only explains an outage if it happened this close to it |
 | `prior_window_ms` | `120000` | Upper bound for an announced restart (the script overrides it per call) |
 | `tick_ms` | `1000` | Housekeeping interval — this is what expires windows even when no messages arrive |
+| `flap_window_ms` | `60000` | Sliding window for the flap detector |
+| `flap_threshold` | `3` | Availability toggles inside the window that count as a flap |
 
-These five are only settable in the file; there are no environment overrides for
+These seven are only settable in the file; there are no environment overrides for
 them. Raising `grace_ms` delays every real alarm by that much — the whole safety
 argument in [How it decides](How-it-decides) rests on it being small and finite.
 
@@ -57,7 +59,16 @@ argument in [How it decides](How-it-decides) rests on it being small and finite.
 when it is missing or different. No token set (and no variable present) means
 intents are refused — the endpoint never becomes open by accident.
 
-Endpoints: `GET /healthz`, `GET /metrics`, `POST /v1/restart-intent`.
+Endpoints: `GET /healthz` (liveness, always `200` while the process runs),
+`GET /readyz` (`503` until the guard holds an MQTT connection **and** the broker
+accepted the `bridge/state` subscription — use this for a container healthcheck,
+so a daemon that lost its broker or whose SUBSCRIBE was refused stops reporting
+ready),
+`GET /metrics`, `POST /v1/restart-intent`.
+
+`/readyz` deliberately does **not** follow the bridge itself: it asks whether the
+guard can observe the bridge, not whether the bridge is up. A `503` means "my
+verdict is not currently backed by broker state", not "Zigbee is broken".
 
 ## Environment overrides
 
@@ -99,6 +110,8 @@ settle_ms = 20000
 attribution_window_ms = 30000
 prior_window_ms = 120000
 tick_ms = 1000
+flap_window_ms = 60000
+flap_threshold = 3
 
 [homeassistant]
 discovery_prefix = "homeassistant"
@@ -120,3 +133,19 @@ docker run --rm -v "$PWD/config:/cfg:ro" --entrypoint /usr/local/bin/z2m-guard \
 `--print-discovery` exits before connecting to anything, so a wrong key in `[guard]`
 or `[homeassistant]` shows up here rather than as a crash-looping container in
 production.
+
+## Startup validation
+
+Before anything binds, the guard rejects a config that parsed but cannot work:
+
+- `mqtt.url` and `mqtt.client_id` must be non-empty,
+- `mqtt.base_topic` must be a topic *root*: no wildcards (`#`, `+`), no leading,
+  trailing or doubled `/`,
+- when `proxy.enabled = true`, `proxy.allow` must contain at least one entry and
+  every entry must be a syntactically valid MQTT filter (`#` only as the last
+  level, `+` only as a whole level).
+
+The last check exists because a typo like `zigbee2mqtt#` (missing slash) is a
+valid single literal level: the proxy would relay nothing and close every
+session, which looks like a broken bridge rather than a broken config. The
+error names the offending entry.
